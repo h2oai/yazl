@@ -16,6 +16,7 @@ function ZipFile() {
   this.entries = [];
   this.firstNotDoneEntryIndex = 0; // every entry before it is done
   this.centralDirectoryIndex = -1; // the next central directory record to write, once started
+  this.waitingForDrain = false; // set while the output drains before anything more is written
   this.outputStreamCursor = 0;
   this.ended = false; // .end() sets this
   this.allDone = false; // set when we've written the last bytes
@@ -105,11 +106,12 @@ ZipFile.prototype.addBuffer = function(buffer, metadataPath, options) {
     entry.setFileDataPumpFunction(function() {
       writeToOutputStream(self, compressedBuffer);
       writeToOutputStream(self, entry.getDataDescriptor());
-      entry.state = Entry.FILE_DATA_DONE;
+      entry.state = Entry.FILE_DATA_IN_PROGRESS;
 
-      // don't call pumpEntries() recursively.
+      // don't call pumpEntries() recursively, nor write a long run of buffers in one go.
       // (also, don't call process.nextTick recursively.)
       setImmediate(function() {
+        entry.state = Entry.FILE_DATA_DONE;
         pumpEntries(self);
       });
     });
@@ -131,7 +133,7 @@ ZipFile.prototype.addEmptyDirectory = function(metadataPath, options) {
   entry.setFileDataPumpFunction(function() {
     writeToOutputStream(self, entry.getDataDescriptor());
     entry.state = Entry.FILE_DATA_DONE;
-    pumpEntries(self);
+    // pumpEntries() goes on to the next entry itself
   });
   pumpEntries(self);
 };
@@ -168,7 +170,34 @@ ZipFile.prototype.end = function(options, calculatedTotalSizeCallback) {
 
 function writeToOutputStream(self, buffer) {
   self.outputStreamCursor += buffer.length;
-  return self.outputStream.write(buffer);
+  self.outputStream.write(buffer);
+}
+
+// if the output asks to drain before more is written, call pump(self) once it has,
+// and return true. a zip of many entries thus never buffers more than the output's
+// high water mark of what yazl writes itself (file data is piped, with its own
+// backpressure), and never writes a long run of entries in one go.
+function waitForDrain(self, pump) {
+  if (self.waitingForDrain) return true;
+  var output = self.outputStream;
+  // a destroyed output never drains: let go of this zipfile then
+  if (output.destroyed) return true;
+  // writableNeedDrain is node 15.2's
+  var needDrain = output.writableNeedDrain;
+  if (needDrain == null) needDrain = output._writableState.needDrain;
+  if (!needDrain) return false;
+  self.waitingForDrain = true;
+  var resume = function() {
+    output.removeListener("close", abandon);
+    self.waitingForDrain = false;
+    pump(self);
+  };
+  var abandon = function() {
+    output.removeListener("drain", resume);
+  };
+  output.once("drain", resume);
+  output.once("close", abandon);
+  return true;
 }
 
 function pumpFileDataReadStream(self, entry, readStream) {
@@ -217,8 +246,30 @@ function pumpEntries(self) {
     }
   }
 
-  // pump entries
-  var entry = getFirstNotDoneEntry();
+  // pump entries, in a loop rather than by recursion, so a long run of entries
+  // that finish as they start (empty directories) can't overflow the stack.
+  var entry;
+  while ((entry = getFirstNotDoneEntry()) != null) {
+    // this entry is not done yet
+    if (entry.state < Entry.READY_TO_PUMP_FILE_DATA) return; // input file not open yet
+    if (entry.state === Entry.FILE_DATA_IN_PROGRESS) return; // we'll get there
+    if (waitForDrain(self, pumpEntries)) return;
+    // start with local file header
+    entry.relativeOffsetOfLocalHeader = self.outputStreamCursor;
+    var localFileHeader = entry.getLocalFileHeader();
+    writeToOutputStream(self, localFileHeader);
+    entry.doFileDataPump();
+    if (self.errored) return;
+  }
+  // all cought up on writing entries
+  if (self.ended) {
+    // head for the exit, once
+    if (self.centralDirectoryIndex !== -1) return;
+    self.offsetOfStartOfCentralDirectory = self.outputStreamCursor;
+    self.centralDirectoryIndex = 0;
+    pumpCentralDirectory(self);
+  }
+
   function getFirstNotDoneEntry() {
     // entries are done in order, so resume where the last search stopped,
     // keeping a zip of n entries O(n) rather than O(n^2).
@@ -228,25 +279,6 @@ function pumpEntries(self) {
     }
     return null;
   }
-  if (entry != null) {
-    // this entry is not done yet
-    if (entry.state < Entry.READY_TO_PUMP_FILE_DATA) return; // input file not open yet
-    if (entry.state === Entry.FILE_DATA_IN_PROGRESS) return; // we'll get there
-    // start with local file header
-    entry.relativeOffsetOfLocalHeader = self.outputStreamCursor;
-    var localFileHeader = entry.getLocalFileHeader();
-    writeToOutputStream(self, localFileHeader);
-    entry.doFileDataPump();
-  } else {
-    // all cought up on writing entries
-    if (self.ended) {
-      // head for the exit, once
-      if (self.centralDirectoryIndex !== -1) return;
-      self.offsetOfStartOfCentralDirectory = self.outputStreamCursor;
-      self.centralDirectoryIndex = 0;
-      pumpCentralDirectory(self);
-    }
-  }
 }
 
 function pumpCentralDirectory(self) {
@@ -254,24 +286,12 @@ function pumpCentralDirectory(self) {
   // so a zip of many entries never buffers the whole of it.
   while (self.centralDirectoryIndex < self.entries.length) {
     if (self.errored) return;
+    if (waitForDrain(self, pumpCentralDirectory)) return;
     var entry = self.entries[self.centralDirectoryIndex++];
-    if (!writeToOutputStream(self, entry.getCentralDirectoryRecord())) {
-      var output = self.outputStream;
-      // a destroyed output never drains: let go of this zipfile then
-      if (output.destroyed) return;
-      var resume = function() {
-        output.removeListener("close", abandon);
-        pumpCentralDirectory(self);
-      };
-      var abandon = function() {
-        output.removeListener("drain", resume);
-      };
-      output.once("drain", resume);
-      output.once("close", abandon);
-      return;
-    }
+    writeToOutputStream(self, entry.getCentralDirectoryRecord());
   }
   if (self.errored) return;
+  if (waitForDrain(self, pumpCentralDirectory)) return;
   writeToOutputStream(self, getEndOfCentralDirectoryRecord(self));
   self.outputStream.end();
   self.allDone = true;

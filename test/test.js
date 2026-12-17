@@ -433,6 +433,82 @@ var weirdChars = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕�
   }
 })();
 
+// Test:
+//  * entries are written as the output drains, not all as they are added.
+(function() {
+  var count = 10000;
+  var padding = new Array(1001).join("x");
+  var zipfile = new yazl.ZipFile();
+  var output = zipfile.outputStream;
+  for (var i = 0; i < count; i++) {
+    zipfile.addEmptyDirectory(padding + i);
+  }
+  zipfile.end();
+  // an output that stops draining would otherwise end the process quietly
+  var passed = false;
+  process.on("exit", function() {
+    if (!passed) throw new Error("entries as the output drains: never finished");
+  });
+  // nothing reads the output yet, so it holds all yazl has written:
+  // both of its buffers, and at most one header past them
+  var buffered = output.writableLength + output.readableLength;
+  var limit = output.writableHighWaterMark + output.readableHighWaterMark + 2000;
+  if (buffered > limit) throw new Error("entries buffered " + buffered + " bytes, over " + limit);
+  output.pipe(new BufferList(function(err, data) {
+    if (err) throw err;
+    yauzl.fromBuffer(data, {lazyEntries: true}, function(err, zipfile) {
+      if (err) throw err;
+      if (zipfile.entryCount !== count) throw new Error("expected " + count + " entries. found: " + zipfile.entryCount);
+      var seen = 0;
+      zipfile.on("entry", function(entry) {
+        if (entry.fileName !== padding + seen + "/") throw new Error("unexpected entry: " + entry.fileName);
+        seen++;
+        zipfile.readEntry();
+      });
+      zipfile.on("end", function() {
+        if (seen !== count) throw new Error("expected " + count + " entries. read: " + seen);
+        passed = true;
+        console.log("entries as the output drains: pass");
+      });
+      zipfile.readEntry();
+    });
+  }));
+})();
+
+// Test:
+//  * a long run of directories queued behind a file is written without recursion.
+(function() {
+  var count = 100000;
+  var zipfile = new yazl.ZipFile();
+  zipfile.addReadStreamLazy("file.txt", function(cb) {
+    // the directories queue up behind the file while it opens
+    setImmediate(function() {
+      cb(null, new BufferList().append(bufferFrom("hello")));
+    });
+  });
+  for (var i = 0; i < count; i++) {
+    zipfile.addEmptyDirectory("dir" + i);
+  }
+  zipfile.end();
+  var passed = false;
+  process.on("exit", function() {
+    if (!passed) throw new Error("directories behind a file: never finished");
+  });
+  // a flowing reader keeps the output empty, so backpressure never breaks up the run
+  var chunks = [];
+  zipfile.outputStream.on("data", function(chunk) {
+    chunks.push(chunk);
+  });
+  zipfile.outputStream.on("end", function() {
+    yauzl.fromBuffer(Buffer.concat(chunks), function(err, zipfile) {
+      if (err) throw err;
+      if (zipfile.entryCount !== count + 1) throw new Error("expected " + (count + 1) + " entries. found: " + zipfile.entryCount);
+      passed = true;
+      console.log("directories behind a file: pass");
+    });
+  });
+})();
+
 function bufferFrom(something, encoding) {
   bufferFrom = modern;
   try {
