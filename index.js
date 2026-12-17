@@ -15,6 +15,7 @@ function ZipFile() {
   this.outputStream = new PassThrough();
   this.entries = [];
   this.firstNotDoneEntryIndex = 0; // every entry before it is done
+  this.centralDirectoryIndex = -1; // the next central directory record to write, once started
   this.outputStreamCursor = 0;
   this.ended = false; // .end() sets this
   this.allDone = false; // set when we've written the last bytes
@@ -166,8 +167,8 @@ ZipFile.prototype.end = function(options, calculatedTotalSizeCallback) {
 };
 
 function writeToOutputStream(self, buffer) {
-  self.outputStream.write(buffer);
   self.outputStreamCursor += buffer.length;
+  return self.outputStream.write(buffer);
 }
 
 function pumpFileDataReadStream(self, entry, readStream) {
@@ -239,17 +240,41 @@ function pumpEntries(self) {
   } else {
     // all cought up on writing entries
     if (self.ended) {
-      // head for the exit
+      // head for the exit, once
+      if (self.centralDirectoryIndex !== -1) return;
       self.offsetOfStartOfCentralDirectory = self.outputStreamCursor;
-      self.entries.forEach(function(entry) {
-        var centralDirectoryRecord = entry.getCentralDirectoryRecord();
-        writeToOutputStream(self, centralDirectoryRecord);
-      });
-      writeToOutputStream(self, getEndOfCentralDirectoryRecord(self));
-      self.outputStream.end();
-      self.allDone = true;
+      self.centralDirectoryIndex = 0;
+      pumpCentralDirectory(self);
     }
   }
+}
+
+function pumpCentralDirectory(self) {
+  // write the central directory as the output drains, rather than all at once,
+  // so a zip of many entries never buffers the whole of it.
+  while (self.centralDirectoryIndex < self.entries.length) {
+    if (self.errored) return;
+    var entry = self.entries[self.centralDirectoryIndex++];
+    if (!writeToOutputStream(self, entry.getCentralDirectoryRecord())) {
+      var output = self.outputStream;
+      // a destroyed output never drains: let go of this zipfile then
+      if (output.destroyed) return;
+      var resume = function() {
+        output.removeListener("close", abandon);
+        pumpCentralDirectory(self);
+      };
+      var abandon = function() {
+        output.removeListener("drain", resume);
+      };
+      output.once("drain", resume);
+      output.once("close", abandon);
+      return;
+    }
+  }
+  if (self.errored) return;
+  writeToOutputStream(self, getEndOfCentralDirectoryRecord(self));
+  self.outputStream.end();
+  self.allDone = true;
 }
 
 function calculateTotalSize(self) {

@@ -2,6 +2,7 @@ var fs = require("fs");
 var yazl = require("../");
 var yauzl = require("yauzl");
 var BufferList = require("./bl-minimal.js");
+var Writable = require("stream").Writable;
 
 // Test:
 //  * filename canonicalization.
@@ -371,6 +372,65 @@ var weirdChars = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕�
       console.log(count + " entries: pass");
     });
   }));
+})();
+
+// Test:
+//  * the central directory is written as the output drains, not all at once.
+(function() {
+  var count = 10000;
+  var padding = new Array(1001).join("x");
+  var zipfile = new yazl.ZipFile();
+  for (var i = 0; i < count; i++) {
+    zipfile.addEmptyDirectory(padding + i);
+  }
+  var output = zipfile.outputStream;
+  // a record is about a name's length, and at most one is written past the buffer
+  var limit = output.writableHighWaterMark + 2000;
+  var mostBuffered = 0;
+  // an output that stops draining would otherwise end the process quietly
+  var passed = false;
+  process.on("exit", function() {
+    if (!passed) throw new Error("central directory as the output drains: never finished");
+  });
+  // a reader that takes a chunk a turn, so the output's buffer is what yazl wrote ahead of it
+  var chunks = [];
+  var reader = new Writable({
+    write: function(chunk, encoding, callback) {
+      chunks.push(chunk);
+      setImmediate(callback);
+    },
+  });
+  reader.on("finish", function() {
+    var data = Buffer.concat(chunks);
+    if (mostBuffered > limit) throw new Error("central directory buffered " + mostBuffered + " bytes, over " + limit);
+    yauzl.fromBuffer(data, {lazyEntries: true}, function(err, zipfile) {
+      if (err) throw err;
+      if (zipfile.entryCount !== count) throw new Error("expected " + count + " entries. found: " + zipfile.entryCount);
+      var seen = 0;
+      zipfile.on("entry", function(entry) {
+        if (entry.fileName !== padding + seen + "/") throw new Error("unexpected entry: " + entry.fileName);
+        seen++;
+        zipfile.readEntry();
+      });
+      zipfile.on("end", function() {
+        if (seen !== count) throw new Error("expected " + count + " entries. read: " + seen);
+        passed = true;
+        console.log("central directory as the output drains: pass");
+      });
+      zipfile.readEntry();
+    });
+  });
+  output.pipe(reader);
+  // end once the entries themselves are read, so only the central directory is buffered
+  (function endOnceDrained() {
+    if (output.writableLength > 0) return setImmediate(endOnceDrained);
+    output.on("data", watch);
+    zipfile.end();
+    watch();
+  })();
+  function watch() {
+    mostBuffered = Math.max(mostBuffered, output.writableLength);
+  }
 })();
 
 function bufferFrom(something, encoding) {
