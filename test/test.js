@@ -350,6 +350,29 @@ var weirdChars = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕�
   if (!gotError) throw new Error("expected error for adding after calling end()");
 })();
 
+// Test:
+//  * many entries are written in time linear in their count.
+(function() {
+  var count = 100000;
+  var start = Date.now();
+  var zipfile = new yazl.ZipFile();
+  for (var i = 0; i < count; i++) {
+    zipfile.addEmptyDirectory("dir" + i);
+  }
+  zipfile.end();
+  zipfile.outputStream.pipe(new BufferList(function(err, data) {
+    if (err) throw err;
+    var elapsed = Date.now() - start;
+    // about 0.1s linear, over 10s quadratic
+    if (elapsed > 5000) throw new Error(count + " entries took " + elapsed + "ms");
+    yauzl.fromBuffer(data, function(err, zipfile) {
+      if (err) throw err;
+      if (zipfile.entryCount !== count) throw new Error("expected " + count + " entries. found: " + zipfile.entryCount);
+      console.log(count + " entries: pass");
+    });
+  }));
+})();
+
 function bufferFrom(something, encoding) {
   bufferFrom = modern;
   try {

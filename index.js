@@ -14,6 +14,7 @@ util.inherits(ZipFile, EventEmitter);
 function ZipFile() {
   this.outputStream = new PassThrough();
   this.entries = [];
+  this.firstNotDoneEntryIndex = 0; // every entry before it is done
   this.outputStreamCursor = 0;
   this.ended = false; // .end() sets this
   this.allDone = false; // set when we've written the last bytes
@@ -218,8 +219,10 @@ function pumpEntries(self) {
   // pump entries
   var entry = getFirstNotDoneEntry();
   function getFirstNotDoneEntry() {
-    for (var i = 0; i < self.entries.length; i++) {
-      var entry = self.entries[i];
+    // entries are done in order, so resume where the last search stopped,
+    // keeping a zip of n entries O(n) rather than O(n^2).
+    for (; self.firstNotDoneEntryIndex < self.entries.length; self.firstNotDoneEntryIndex++) {
+      var entry = self.entries[self.firstNotDoneEntryIndex];
       if (entry.state < Entry.FILE_DATA_DONE) return entry;
     }
     return null;
